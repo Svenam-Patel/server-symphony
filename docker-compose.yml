@@ -1,0 +1,25 @@
+# One command: docker compose up -d --build   then open http://localhost:8080
+# Needs a .env file next to this one with INGEST_TOKEN=<a long random string>.
+
+services:
+  symphony:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      INGEST_TOKEN: ${INGEST_TOKEN:?Set INGEST_TOKEN in a .env file}
+      SHOP_URL: http://shop:9090
+      TRUST_PROXY: ${TRUST_PROXY:-0}           # set to 1 when running behind a reverse proxy
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+  shop:
+    build: ./demo
+    command: ["-symphony", "http://symphony:8080", "-rps", "40", "-chaos-ttl", "30s"]
+    environment:
+      INGEST_TOKEN: ${INGEST_TOKEN:?Set INGEST_TOKEN in a .env file}
+    restart: unless-stopped
+    # No "ports": the shop is only reachable inside Docker.
+    # Visitors can only touch it through Symphony's rate-limited /api/chaos.

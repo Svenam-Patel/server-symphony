@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"net/url"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,14 +33,17 @@ type listener struct {
 // Hub fans out frames to every connected listener over Server-Sent Events (SSE).
 // Rule: a slow listener never slows down the aggregator or the other listeners.
 type Hub struct {
+	allowOrigin  func(origin string) bool
+	maxListeners int
+
 	mu        sync.Mutex
 	listeners map[*listener]struct{}
 	dropped   atomic.Int64 // frames skipped for slow listeners
 	kicked    atomic.Int64 // listeners disconnected for being too slow
 }
 
-func NewHub() *Hub {
-	return &Hub{listeners: map[*listener]struct{}{}}
+func NewHub(allowOrigin func(string) bool, maxListeners int) *Hub {
+	return &Hub{allowOrigin: allowOrigin, maxListeners: maxListeners, listeners: map[*listener]struct{}{}}
 }
 
 func (h *Hub) Count() int {
@@ -75,10 +77,15 @@ func (h *Hub) Broadcast(f Frame) {
 	}
 }
 
-func (h *Hub) add(l *listener) {
+// add registers a listener, unless the hub is full.
+func (h *Hub) add(l *listener) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if len(h.listeners) >= h.maxListeners {
+		return false
+	}
 	h.listeners[l] = struct{}{}
+	return true
 }
 
 func (h *Hub) remove(l *listener) {
@@ -90,33 +97,27 @@ func (h *Hub) remove(l *listener) {
 	}
 }
 
-// localOrigin reports whether a browser request comes from a page on this machine.
-func localOrigin(origin string) bool {
-	u, err := url.Parse(origin)
-	if err != nil {
-		return false
-	}
-	host := u.Hostname()
-	return host == "localhost" || host == "127.0.0.1"
-}
-
 // ServeSSE streams frames to one browser: GET /stream
 func (h *Hub) ServeSSE(w http.ResponseWriter, r *http.Request) {
-	if origin := r.Header.Get("Origin"); origin != "" {
-		if !localOrigin(origin) {
-			http.Error(w, "origin not allowed", http.StatusForbidden)
-			return
-		}
-		w.Header().Set("Access-Control-Allow-Origin", origin) // lets the dashboard (another port) connect
+	origin := r.Header.Get("Origin")
+	if !h.allowOrigin(origin) {
+		http.Error(w, "origin not allowed", http.StatusForbidden)
+		return
+	}
+	if origin != "" {
+		w.Header().Set("Access-Control-Allow-Origin", origin) // lets an allowed page on another port connect
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no") // ask proxies not to buffer the stream
 
-	rc := http.NewResponseController(w)
 	l := &listener{send: make(chan []byte, sendBuffer)}
-	h.add(l)
+	if !h.add(l) {
+		http.Error(w, "too many listeners, try again later", http.StatusServiceUnavailable)
+		return
+	}
 	defer h.remove(l)
+	rc := http.NewResponseController(w)
 
 	heartbeat := time.NewTicker(heartbeatEvery)
 	defer heartbeat.Stop()

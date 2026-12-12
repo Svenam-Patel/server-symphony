@@ -20,15 +20,22 @@ type Event struct {
 
 // server holds everything the HTTP handlers need.
 type server struct {
-	agg      *Aggregator
-	hub      *Hub
-	composer *Composer
-	received atomic.Int64 // events accepted since start
-	rejected atomic.Int64 // events refused because the buffer was full
+	cfg        config
+	agg        *Aggregator
+	hub        *Hub
+	composer   *Composer
+	chaosLimit *limiter
+	client     *http.Client
+	received   atomic.Int64 // events accepted since start
+	rejected   atomic.Int64 // events refused because the buffer was full
 }
 
 // handleIngest accepts a JSON array of events: POST /ingest
 func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
+	if !s.ingestAuthorized(r) {
+		http.Error(w, "missing or wrong ingest token", http.StatusUnauthorized)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // refuse bodies bigger than 1 MB
 
 	var events []Event
@@ -38,8 +45,8 @@ func (s *server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range events {
 		e := &events[i]
-		if e.Endpoint == "" || e.Status < 100 || e.Status > 599 || e.LatencyMs < 0 {
-			http.Error(w, fmt.Sprintf("event %d is invalid: need endpoint, status 100-599, latency_ms >= 0", i), http.StatusBadRequest)
+		if e.Endpoint == "" || len(e.Endpoint) > 100 || e.Status < 100 || e.Status > 599 || e.LatencyMs < 0 {
+			http.Error(w, fmt.Sprintf("event %d is invalid: need endpoint (max 100 chars), status 100-599, latency_ms >= 0", i), http.StatusBadRequest)
 			return
 		}
 		if e.Time.IsZero() {
@@ -91,23 +98,49 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
-func main() {
+func newServer(cfg config) *server {
 	s := &server{
-		agg:      NewAggregator(10_000, 2_400), // 10k-event buffer; keep last 2400 windows (10 min of activity)
-		hub:      NewHub(),
-		composer: NewComposer(),
+		cfg:        cfg,
+		agg:        NewAggregator(10_000, 2_400), // 10k-event buffer; keep last 2400 windows (10 min of activity)
+		hub:        NewHub(cfg.originAllowed, cfg.MaxListeners),
+		composer:   NewComposer(),
+		chaosLimit: newLimiter(0.5, 5), // 5 quick chaos clicks, then one every 2 seconds
+		client:     &http.Client{Timeout: 5 * time.Second},
 	}
 	// Every 250 ms: window -> notes and alerts -> every listener.
 	s.agg.OnWindow = func(w Window) { s.hub.Broadcast(Frame{Type: "beat", Data: s.composer.Compose(w)}) }
-	go s.agg.Run() // start the aggregator goroutine (after OnWindow is set)
+	return s
+}
 
+func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /ingest", s.handleIngest)
 	mux.HandleFunc("GET /windows", s.handleWindows)
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("GET /stream", s.hub.ServeSSE)
+	mux.HandleFunc("GET /api/chaos", s.handleChaosProxy)
+	mux.HandleFunc("POST /api/chaos", s.handleChaosProxy)
+	mux.HandleFunc("POST /api/chaos/reset", s.handleChaosProxy)
+	if s.cfg.DashboardDir != "" {
+		mux.Handle("GET /", dashboard(s.cfg.DashboardDir))
+	}
+	return mux
+}
 
-	addr := ":8080"
-	log.Printf("server-symphony listening on http://localhost%s", addr)
-	log.Fatal(http.ListenAndServe(addr, mux))
+func main() {
+	cfg := loadConfig()
+	s := newServer(cfg)
+	go s.agg.Run() // start the aggregator goroutine (after OnWindow is set)
+
+	if cfg.IngestToken == "" {
+		log.Printf("WARNING: INGEST_TOKEN is not set, so anyone who can reach this server can send events. Fine on your laptop, not on the internet.")
+	}
+	srv := &http.Server{
+		Addr:              cfg.Addr,
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 5 * time.Second,   // drop clients that send headers too slowly (slowloris)
+		IdleTimeout:       120 * time.Second, // no WriteTimeout: /stream stays open on purpose
+	}
+	log.Printf("server-symphony listening on %s (dashboard: %q, chaos proxy: %q)", cfg.Addr, cfg.DashboardDir, cfg.ShopURL)
+	log.Fatal(srv.ListenAndServe())
 }

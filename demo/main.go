@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -42,13 +43,22 @@ var endpoints = []shopEndpoint{
 
 // chaos is the damage currently injected into one endpoint.
 type chaos struct {
-	ErrorRate float64 `json:"error_rate"` // 0..1, share of requests that fail with 500
-	ExtraMs   float64 `json:"extra_ms"`   // extra latency added to every request
+	ErrorRate  float64   `json:"error_rate"`   // 0..1, share of requests that fail with 500
+	ExtraMs    float64   `json:"extra_ms"`     // extra latency added to every request
+	Until      time.Time `json:"-"`            // when it heals by itself (zero = never)
+	ExpiresInS int       `json:"expires_in_s"` // seconds until it heals, for the dashboard (0 = never)
+}
+
+// active reports whether this damage is still in effect.
+func (c chaos) active(now time.Time) bool {
+	return (c.ErrorRate > 0 || c.ExtraMs > 0) && (c.Until.IsZero() || now.Before(c.Until))
 }
 
 type shop struct {
-	mu    sync.RWMutex
-	chaos map[string]chaos // key: "POST /pay"
+	mu       sync.RWMutex
+	chaos    map[string]chaos // key: "POST /pay"
+	chaosTTL time.Duration    // chaos heals by itself after this (0 = never)
+	token    string           // sent to Symphony as "Authorization: Bearer <token>"
 
 	events   chan event // requests waiting to be reported
 	dropped  atomic.Int64
@@ -63,6 +73,9 @@ func (s *shop) handle(ep shopEndpoint) http.HandlerFunc {
 		s.mu.RLock()
 		c := s.chaos[key]
 		s.mu.RUnlock()
+		if !c.active(time.Now()) {
+			c = chaos{} // healed
+		}
 
 		delay := ep.baseMs*(0.7+0.6*rand.Float64()) + c.ExtraMs // normal jitter +/-30%
 		time.Sleep(time.Duration(delay * float64(time.Millisecond)))
@@ -111,7 +124,12 @@ func (s *shop) report(symphonyURL string) {
 			return
 		}
 		body, _ := json.Marshal(batch)
-		resp, err := client.Post(symphonyURL+"/ingest", "application/json", bytes.NewReader(body))
+		req, _ := http.NewRequest(http.MethodPost, symphonyURL+"/ingest", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if s.token != "" {
+			req.Header.Set("Authorization", "Bearer "+s.token)
+		}
+		resp, err := client.Do(req)
 		if err != nil || resp.StatusCode != http.StatusAccepted {
 			s.failures.Add(1) // Symphony down or busy: lose this batch, keep the shop running
 		} else {
@@ -169,7 +187,7 @@ func customers(shopURL string, rps int) {
 	}
 }
 
-// localOrigin lets only pages on this machine (the dashboard) call the chaos API from a browser.
+// allowLocal lets only pages on this machine (the dashboard) call the chaos API from a browser.
 func allowLocal(w http.ResponseWriter, r *http.Request) bool {
 	origin := r.Header.Get("Origin")
 	if origin == "" {
@@ -205,15 +223,38 @@ func (s *shop) handleChaos(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "need endpoint (e.g. POST /pay), error_rate 0-1, extra_ms 0-5000", http.StatusBadRequest)
 			return
 		}
+		c := chaos{ErrorRate: rate, ExtraMs: extra}
+		if s.chaosTTL > 0 {
+			c.Until = time.Now().Add(s.chaosTTL)
+		}
 		s.mu.Lock()
-		s.chaos[key] = chaos{rate, extra}
+		s.chaos[key] = c
 		s.mu.Unlock()
-		log.Printf("chaos: %s error_rate=%.2f extra_ms=%.0f", key, rate, extra)
+		log.Printf("chaos: %s error_rate=%.2f extra_ms=%.0f (heals in %v)", key, rate, extra, s.chaosTTL)
 	}
+	writeChaos(w, s.activeChaos())
+}
+
+// activeChaos returns the damage still in effect, with seconds left until it heals.
+func (s *shop) activeChaos() map[string]chaos {
+	now := time.Now()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	out := map[string]chaos{}
+	for k, c := range s.chaos {
+		if c.active(now) {
+			if !c.Until.IsZero() {
+				c.ExpiresInS = int(c.Until.Sub(now).Seconds() + 0.999)
+			}
+			out[k] = c
+		}
+	}
+	return out
+}
+
+func writeChaos(w http.ResponseWriter, state map[string]chaos) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(s.chaos)
+	json.NewEncoder(w).Encode(state)
 }
 
 // handleReset: POST /chaos/reset removes all damage.
@@ -225,17 +266,18 @@ func (s *shop) handleReset(w http.ResponseWriter, r *http.Request) {
 	s.chaos = map[string]chaos{}
 	s.mu.Unlock()
 	log.Printf("chaos: reset")
-	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprint(w, "{}")
+	writeChaos(w, map[string]chaos{})
 }
 
 func main() {
 	addr := flag.String("addr", ":9090", "address for the shop API")
 	symphony := flag.String("symphony", "http://localhost:8080", "Server Symphony URL")
 	rps := flag.Int("rps", 40, "customer requests per second (0 = no generated traffic)")
+	chaosTTL := flag.Duration("chaos-ttl", 30*time.Second, "chaos heals by itself after this (0 = never)")
+	token := flag.String("token", os.Getenv("INGEST_TOKEN"), "token for Symphony's /ingest (default: $INGEST_TOKEN)")
 	flag.Parse()
 
-	s := &shop{chaos: map[string]chaos{}, events: make(chan event, 10_000)}
+	s := &shop{chaos: map[string]chaos{}, chaosTTL: *chaosTTL, token: *token, events: make(chan event, 10_000)}
 	mux := http.NewServeMux()
 	for _, ep := range endpoints {
 		key := ep.method + " " + ep.path

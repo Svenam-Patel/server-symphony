@@ -12,7 +12,7 @@ import (
 // A listener that never reads must not stop a fast listener from getting frames,
 // and must eventually be disconnected.
 func TestSlowListenerIsDroppedNotWaitedOn(t *testing.T) {
-	hub := NewHub()
+	hub := NewHub(config{}.originAllowed, 100)
 	srv := httptest.NewServer(http.HandlerFunc(hub.ServeSSE))
 	defer srv.Close()
 
@@ -69,7 +69,7 @@ func TestSlowListenerIsDroppedNotWaitedOn(t *testing.T) {
 }
 
 func TestForeignOriginRejected(t *testing.T) {
-	hub := NewHub()
+	hub := NewHub(config{}.originAllowed, 100)
 	srv := httptest.NewServer(http.HandlerFunc(hub.ServeSSE))
 	defer srv.Close()
 	req, _ := http.NewRequest("GET", srv.URL, nil)
@@ -81,5 +81,27 @@ func TestForeignOriginRejected(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("status = %d, want 403", resp.StatusCode)
+	}
+}
+
+func TestListenerLimit(t *testing.T) {
+	hub := NewHub(config{}.originAllowed, 1)
+	srv := httptest.NewServer(http.HandlerFunc(hub.ServeSSE))
+	defer srv.Close()
+	first, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Body.Close()
+	for hub.Count() < 1 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	second, err := http.Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Body.Close()
+	if second.StatusCode != http.StatusServiceUnavailable {
+		t.Errorf("second listener got %d, want 503", second.StatusCode)
 	}
 }

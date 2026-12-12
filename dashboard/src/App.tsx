@@ -6,8 +6,6 @@ import type { Alert, Beat } from './types'
 import { useSymphony } from './useSymphony'
 import { VOICE_COLORS, Visualizer } from './Visualizer'
 
-const SYMPHONY_URL = import.meta.env.VITE_SYMPHONY_URL ?? 'http://localhost:8080'
-const SHOP_URL = import.meta.env.VITE_SHOP_URL ?? 'http://localhost:9090'
 const HISTORY_BEATS = 120 // 30 seconds
 
 type EndpointView = { voice: string; seen: number; alerting: number }
@@ -84,7 +82,7 @@ export default function App() {
     }
   }, [])
 
-  const status = useSymphony(SYMPHONY_URL, onBeat)
+  const status = useSymphony('', onBeat) // same origin: the Go server (or Vite's proxy to it)
 
   async function toggleSound() {
     if (!soundOn) await Tone.start() // browsers only allow audio after a click
@@ -165,7 +163,7 @@ export default function App() {
           </div>
         </section>
 
-        <ChaosPanel shopUrl={SHOP_URL} />
+        <ChaosPanel />
 
         <section className="panel">
           <h2>Alerts</h2>
