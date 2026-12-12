@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -79,7 +80,11 @@ func (s *server) handleWindows(w http.ResponseWriter, r *http.Request) {
 
 // handleHealth reports that the server is up: GET /health
 func (s *server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	var mem runtime.MemStats
+	runtime.ReadMemStats(&mem)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"heap_mb":          float64(mem.HeapAlloc) / (1 << 20),
+		"goroutines":       runtime.NumGoroutine(),
 		"status":           "ok",
 		"events_received":  s.received.Load(),
 		"events_rejected":  s.rejected.Load(),
