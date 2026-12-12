@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 const SHOP_ENDPOINTS = ['GET /products', 'GET /orders', 'POST /cart', 'POST /pay']
 
@@ -8,6 +8,22 @@ type ChaosState = Record<string, { error_rate: number; extra_ms: number }>
 export function ChaosPanel({ shopUrl }: { shopUrl: string }) {
   const [chaos, setChaos] = useState<ChaosState>({})
   const [error, setError] = useState<string | null>(null)
+
+  // Ask the shop for its current chaos settings on load and every 2 seconds,
+  // so the panel is correct even if chaos was changed from somewhere else.
+  useEffect(() => {
+    const load = () =>
+      fetch(`${shopUrl}/chaos`)
+        .then((r) => r.json())
+        .then((state: ChaosState) => {
+          setChaos(state)
+          setError(null)
+        })
+        .catch(() => setError(`Can't reach the demo shop at ${shopUrl}. Is it running?`))
+    load()
+    const id = setInterval(load, 2000)
+    return () => clearInterval(id)
+  }, [shopUrl])
 
   async function send(path: string) {
     try {
