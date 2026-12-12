@@ -60,18 +60,34 @@ type baseline struct {
 // so the baselines need no locks; only the Alerts counter is shared.
 type Composer struct {
 	baselines map[string]*baseline
-	Alerts    atomic.Int64 // total alerts raised (read by /health from another goroutine)
+	voiceOf   map[string]string // endpoint -> instrument, fixed once assigned
+	voiceUse  map[string]int    // instrument -> how many endpoints use it
+	Alerts    atomic.Int64      // total alerts raised (read by /health from another goroutine)
 }
 
 func NewComposer() *Composer {
-	return &Composer{baselines: map[string]*baseline{}}
+	return &Composer{baselines: map[string]*baseline{}, voiceOf: map[string]string{}, voiceUse: map[string]int{}}
 }
 
-// voiceFor picks an instrument from the endpoint's name, so it is the same every run.
-func voiceFor(endpoint string) string {
+// voiceFor gives each new endpoint the least-used instrument, so endpoints sound different
+// from each other. Ties are broken by a hash of the name, and the choice never changes afterwards.
+func (c *Composer) voiceFor(endpoint string) string {
+	if v, ok := c.voiceOf[endpoint]; ok {
+		return v
+	}
 	h := fnv.New32a()
 	h.Write([]byte(endpoint))
-	return voices[h.Sum32()%uint32(len(voices))]
+	start := int(h.Sum32() % uint32(len(voices)))
+	best := ""
+	for i := range voices {
+		v := voices[(start+i)%len(voices)]
+		if best == "" || c.voiceUse[v] < c.voiceUse[best] {
+			best = v
+		}
+	}
+	c.voiceOf[endpoint] = best
+	c.voiceUse[best]++
+	return best
 }
 
 // Compose turns one window into notes and alerts.
@@ -94,7 +110,7 @@ func (c *Composer) Compose(w Window) Beat {
 
 		alerts := c.detect(endpoint, s, b, w.End)
 		beat.Alerts = append(beat.Alerts, alerts...)
-		beat.Notes = append(beat.Notes, notesFor(endpoint, s, b)...)
+		beat.Notes = append(beat.Notes, notesFor(endpoint, c.voiceFor(endpoint), s, b)...)
 		b.update(s, len(alerts) > 0)
 	}
 	return beat
@@ -142,9 +158,7 @@ func (b *baseline) update(s EndpointStats, anomalous bool) {
 }
 
 // notesFor maps one endpoint's traffic to notes.
-func notesFor(endpoint string, s EndpointStats, b *baseline) []Note {
-	voice := voiceFor(endpoint)
-
+func notesFor(endpoint, voice string, s EndpointStats, b *baseline) []Note {
 	// Pitch: faster than usual -> higher, slower -> lower (each doubling of latency = 3 steps down).
 	step := scaleLength / 2
 	if b.p50 > 0 && s.P50Ms > 0 {

@@ -22,9 +22,18 @@ func pitchOf(beat Beat, voiceNot string) int {
 	return -1
 }
 
-func TestSameEndpointSameVoice(t *testing.T) {
-	if voiceFor("GET /orders") != voiceFor("GET /orders") {
-		t.Fatal("voice must be stable")
+func TestVoices(t *testing.T) {
+	c := NewComposer()
+	seen := map[string]bool{}
+	for _, e := range []string{"GET /products", "GET /orders", "POST /cart", "POST /pay"} {
+		v := c.voiceFor(e)
+		if seen[v] {
+			t.Fatalf("%s got %s, which another endpoint already uses", e, v)
+		}
+		seen[v] = true
+	}
+	if c.voiceFor("GET /orders") != c.voiceFor("GET /orders") {
+		t.Fatal("an endpoint's voice must never change")
 	}
 }
 
